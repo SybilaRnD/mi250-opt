@@ -1,0 +1,19 @@
+# Built binaries & runtime caches
+build/
+cache/
+runtime/
+evidence/
+*.o
+*.so
+*.hsaco
+__pycache__/
+*.pyc
+.venv/
+
+# Local config & secrets
+.env
+keys.json
+*.log
+*.csv
+*.safetensors
+*.bin

@@ -1,0 +1,16 @@
+{
+  "keys": [
+    {
+      "name": "team-logging",
+      "mode": "logging",
+      "key": "REPLACE_WITH_SK_DSV41_LOG_KEY",
+      "enabled": true
+    },
+    {
+      "name": "team-nologging",
+      "mode": "nologging",
+      "key": "REPLACE_WITH_SK_DSV41_NOLOG_KEY",
+      "enabled": true
+    }
+  ]
+}

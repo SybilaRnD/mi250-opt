@@ -1,0 +1,180 @@
+// =========================================================================
+// WAVE 9 1-WAVE 128-ELEMENT BITONIC PLANNER (65 <= TL <= 128)
+// Eliminates the +5.21us cliff at T=11 (TL=66 -> C1 Rust K=10!) in
+// router_reduce_topk_mcta_v5_kernel by running the entire sort+group-plan
+// in-register on the last arriving CTA (ZERO 2nd kernel launch!).
+// =========================================================================
+
+// Sorts up to 128 keys (2 keys per lane: lo in [0..63], hi in [64..127])
+// in a single 64-lane wavefront using exact bitonic merge + <=8 chunk splitting!
+__device__ __forceinline__ void wave_plan_128_fast(
+    const int32_t* __restrict__ flat_ids,
+    int32_t* __restrict__ exp_ids,
+    int32_t* __restrict__ grp_offs,
+    int32_t* __restrict__ grp_cnts,
+    int32_t* __restrict__ order,
+    int TL, int lane
+) {
+    int32_t raw0 = (lane < TL) ? flat_ids[lane] : -1;
+    int32_t raw1 = (lane + 64 < TL) ? flat_ids[lane + 64] : -1;
+    uint32_t e0 = (lane < TL && raw0 >= 0) ? uint32_t(raw0) : 0x7FFFFFu;
+    uint32_t e1 = (lane + 64 < TL && raw1 >= 0) ? uint32_t(raw1) : 0x7FFFFFu;
+    uint32_t k0 = (e0 << 8) | uint32_t(lane);
+    uint32_t k1 = (e1 << 8) | uint32_t(lane + 64);
+
+    // 1. Sort k0 ascending [0..63] and k1 descending [64..127] (bitonic sequence of 128!)
+    #pragma unroll
+    for (int k = 2; k <= 64; k <<= 1) {
+        #pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            uint32_t p0 = xor_u32_fast(k0, j);
+            bool asc0 = (((lane & k) == 0) == ((lane & j) != 0));
+            k0 = asc0 ? (k0 > p0 ? k0 : p0) : (k0 < p0 ? k0 : p0);
+
+            uint32_t p1 = xor_u32_fast(k1, j);
+            // Reverse direction for upper half so k0[0..63] asc + k1[0..63] desc forms 128-bitonic!
+            bool asc1 = !asc0;
+            k1 = asc1 ? (k1 > p1 ? k1 : p1) : (k1 < p1 ? k1 : p1);
+        }
+    }
+    // 2. Compare-exchange across half distance 64 (k0 vs k1 in same lane!)
+    {
+        uint32_t mn = (k0 < k1) ? k0 : k1;
+        uint32_t mx = (k0 > k1) ? k0 : k1;
+        k0 = mn;
+        k1 = mx;
+    }
+    // 3. Bitonic merge each 64-element half ascending (j = 32, 16, 8, 4, 2, 1)
+    #pragma unroll
+    for (int j = 32; j > 0; j >>= 1) {
+        uint32_t p0 = xor_u32_fast(k0, j);
+        bool take_max = ((lane & j) != 0);
+        k0 = take_max ? (k0 > p0 ? k0 : p0) : (k0 < p0 ? k0 : p0);
+
+        uint32_t p1 = xor_u32_fast(k1, j);
+        k1 = take_max ? (k1 > p1 ? k1 : p1) : (k1 < p1 ? k1 : p1);
+    }
+
+    // Write sorted order[0..TL-1]
+    if (lane < TL) order[lane] = int32_t(k0 & 0xFFu);
+    if (lane + 64 < TL) order[lane + 64] = int32_t(k1 & 0xFFu);
+
+    uint32_t se0 = k0 >> 8;
+    uint32_t se1 = k1 >> 8;
+    bool v0 = (se0 < 0x7FFFFFu);
+    bool v1 = (se1 < 0x7FFFFFu);
+
+    uint32_t prev0 = __shfl_up(se0, 1);
+    uint32_t prev1 = __shfl_up(se1, 1);
+    uint32_t last0 = __shfl(se0, 63);
+    if (lane == 0) prev1 = last0;
+
+    bool st0 = v0 && (lane == 0 || se0 != prev0);
+    bool st1 = v1 && (se1 != prev1);
+
+    uint64_t vm0 = __ballot(v0);
+    uint64_t vm1 = __ballot(v1);
+    uint64_t sm0 = __ballot(st0);
+    uint64_t sm1 = __ballot(st1);
+    int n_valid = __popcll(vm0) + __popcll(vm1);
+
+    // Note: max 16 tokens -> max 16 tokens per expert, so an expert run can exceed 8!
+    // Check if ANY run exceeds 8 (for T <= 16, rare but MUST be exact!).
+    // Use tiny LDS array s_se[128] / s_start[128] — ONLY 1 wave, ZERO __syncthreads() needed!
+    __shared__ uint32_t s_se[128];
+    __shared__ int32_t  s_run_start[128];
+    s_se[lane] = se0;
+    s_se[lane + 64] = se1;
+
+    int base_sm1 = __popcll(sm0);
+    int n_runs = base_sm1 + __popcll(sm1);
+    if (st0) {
+        uint64_t below = (lane == 0) ? 0ULL : ((1ULL << lane) - 1ULL);
+        int r = __popcll(sm0 & below);
+        s_run_start[r] = lane;
+    }
+    if (st1) {
+        uint64_t below = (lane == 0) ? 0ULL : ((1ULL << lane) - 1ULL);
+        int r = base_sm1 + __popcll(sm1 & below);
+        s_run_start[r] = lane + 64;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    // Fast path: check if max run length <= 8 across all runs (common case!)
+    int rlen0 = 0, rlen1 = 0;
+    int rs0 = 0, rs1 = 0;
+    if (lane < n_runs) {
+        rs0 = s_run_start[lane];
+        int re0 = (lane + 1 < n_runs) ? s_run_start[lane + 1] : n_valid;
+        rlen0 = re0 - rs0;
+    }
+    if (lane + 64 < n_runs) {
+        rs1 = s_run_start[lane + 64];
+        int re1 = (lane + 65 < n_runs) ? s_run_start[lane + 65] : n_valid;
+        rlen1 = re1 - rs1;
+    }
+    bool need_split = (__ballot(rlen0 > 8 || rlen1 > 8) != 0ULL);
+
+    if (!need_split) {
+        if (lane < n_runs) {
+            exp_ids[lane]  = int32_t(s_se[rs0]);
+            grp_offs[lane] = rs0;
+            grp_cnts[lane] = rlen0;
+        } else if (lane < TL) {
+            exp_ids[lane]  = -1;
+            grp_offs[lane] = 0;
+            grp_cnts[lane] = 0;
+        }
+        if (lane + 64 < n_runs) {
+            exp_ids[lane + 64]  = int32_t(s_se[rs1]);
+            grp_offs[lane + 64] = rs1;
+            grp_cnts[lane + 64] = rlen1;
+        } else if (lane + 64 < TL) {
+            exp_ids[lane + 64]  = -1;
+            grp_offs[lane + 64] = 0;
+            grp_cnts[lane + 64] = 0;
+        }
+    } else {
+        // Rare case (any expert count > 8): split into <=8 chunks in parallel via prefix sum of (rlen+7)/8!
+        int ch0 = (lane < n_runs) ? ((rlen0 + 7) >> 3) : 0;
+        int ch1 = (lane + 64 < n_runs) ? ((rlen1 + 7) >> 3) : 0;
+        // Inclusive prefix sum over 64 lanes for ch0 and ch1
+        int p0 = ch0, p1 = ch1;
+        #pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            int t0 = __shfl_up(p0, off);
+            int t1 = __shfl_up(p1, off);
+            if (lane >= off) { p0 += t0; p1 += t1; }
+        }
+        int tot0 = __shfl(p0, 63);
+        int tot_g = tot0 + __shfl(p1, 63);
+        if (lane < n_runs) {
+            int g0 = p0 - ch0;
+            int32_t eid = int32_t(s_se[rs0]);
+            for (int c = 0; c < ch0; ++c) {
+                int off = rs0 + c * 8;
+                int cnt = min(8, rlen0 - c * 8);
+                exp_ids[g0 + c]  = eid;
+                grp_offs[g0 + c] = off;
+                grp_cnts[g0 + c] = cnt;
+            }
+        }
+        if (lane + 64 < n_runs) {
+            int g1 = tot0 + p1 - ch1;
+            int32_t eid = int32_t(s_se[rs1]);
+            for (int c = 0; c < ch1; ++c) {
+                int off = rs1 + c * 8;
+                int cnt = min(8, rlen1 - c * 8);
+                exp_ids[g1 + c]  = eid;
+                grp_offs[g1 + c] = off;
+                grp_cnts[g1 + c] = cnt;
+            }
+        }
+        if (lane >= tot_g && lane < TL) {
+            exp_ids[lane] = -1; grp_offs[lane] = 0; grp_cnts[lane] = 0;
+        }
+        if (lane + 64 >= tot_g && lane + 64 < TL) {
+            exp_ids[lane + 64] = -1; grp_offs[lane + 64] = 0; grp_cnts[lane + 64] = 0;
+        }
+    }
+}
